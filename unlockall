@@ -1,0 +1,762 @@
+-- khang skin change
+-- Standalone rebuild of the "unlock all" + "cosmetics changer" parts of the supplied script.
+-- Everything build-dependent lives in CFG below with where it came from.
+-- Status: NOT run in-game by the author. Syntax-checked only.
+
+local CFG = {
+	-- Provenance: every name below was read from the supplied script (message__7_.txt).
+	-- "confirmed" = used verbatim there. "inferred" = deduced from naming, check it in-game.
+	moduleSearch = {
+		-- name-based descendant search; the original used need_module(root, name) the same way
+		CosmeticLibrary = "ReplicatedStorage", -- confirmed: r111, has .Cosmetics[name] = {Type, ItemName, ...}
+		ItemLibrary = "ReplicatedStorage", -- confirmed: has .Items[name] = {Type, Category, ...}
+		ReplicatedClass = "ReplicatedStorage", -- confirmed path: ReplicatedStorage.Modules.ReplicatedClass, has :ToEnum()
+		EnumLibrary = "ReplicatedStorage", -- confirmed name; used only as ToEnum fallback (inferred)
+		PlayerDataController = "PlayerScripts", -- confirmed: .CurrentData, .Get, .GetWeaponData
+		ClientItem = "PlayerScripts", -- confirmed: ._CreateViewModel
+		ClientViewModel = "PlayerScripts", -- confirmed: .new, .GetWrap, :_UpdateWrap
+		Equipment = "PlayerScripts", -- confirmed: PlayerScripts.Modules.UserInterface.Equipment; the game's own loadout UI
+	},
+	skipNamePatterns = { "MISSING_", "missing_", "Bubblegum" }, -- confirmed: BuildFakeInventory filter
+	kinds = { "skin", "wrap", "charm" }, -- finisher exists in the source but its hook was not ported
+	slotOf = { skin = "Skin", wrap = "Wrap", charm = "Charm" }, -- confirmed: cosmetic_unlock_mirror
+	typeOf = { skin = "Skin", wrap = "Wrap", charm = "Charm" }, -- skin confirmed; wrap/charm inferred
+	title = "KHANG SKIN CHANGE",
+	uiScale = 0.8, -- 1 = original size; lower = smaller panels
+}
+
+local cloneref = cloneref or function(x) return x end
+local Players = cloneref(game:GetService("Players"))
+local ReplicatedStorage = cloneref(game:GetService("ReplicatedStorage"))
+local UserInputService = cloneref(game:GetService("UserInputService"))
+local LocalPlayer = Players.LocalPlayer
+
+if getgenv then
+	local g = getgenv()
+	if g.KhangSkinChange and g.KhangSkinChange.destroy then
+		pcall(g.KhangSkinChange.destroy)
+	end
+end
+
+-- ───────────────────────── module lookup ─────────────────────────
+
+local function rootOf(name)
+	if name == "ReplicatedStorage" then return ReplicatedStorage end
+	return LocalPlayer:WaitForChild("PlayerScripts", 30)
+end
+
+local function findModule(rootName, modName)
+	local root = rootOf(rootName)
+	if not root then return nil end
+	for _, d in ipairs(root:GetDescendants()) do
+		local pathOk = modName ~= "Equipment" or d:FindFirstAncestor("UserInterface") ~= nil
+		if pathOk and d:IsA("ModuleScript") and d.Name == modName then
+			local ok, m = pcall(require, d)
+			if ok and type(m) == "table" then return m end
+		end
+	end
+	return nil
+end
+
+local Mods = {}
+local function loadModules()
+	for modName, rootName in pairs(CFG.moduleSearch) do
+		Mods[modName] = findModule(rootName, modName)
+	end
+	local required = { "CosmeticLibrary", "ItemLibrary", "PlayerDataController", "ClientItem", "ClientViewModel" }
+	local missing = {}
+	for _, n in ipairs(required) do
+		if not Mods[n] then missing[#missing + 1] = n end
+	end
+	if #missing > 0 then
+		return false, "missing modules: " .. table.concat(missing, ", ")
+	end
+	if type(Mods.CosmeticLibrary.Cosmetics) ~= "table" then
+		return false, "CosmeticLibrary.Cosmetics is not a table"
+	end
+	if type(Mods.ItemLibrary.Items) ~= "table" then
+		return false, "ItemLibrary.Items is not a table"
+	end
+	return true
+end
+
+-- ───────────────────────── state ─────────────────────────
+
+local State = {
+	hooksOn = false, -- hooks installed and cosmetics applied
+	unlockAll = false, -- fake inventories returned from Get
+	fakeInventory = {},
+	fakeWeapons = {},
+	equipped = {}, -- equipped[weapon] = { Skin = cosmeticTable, Wrap = {Name,Inverted}, Charm = {Name} }
+	picks = {}, -- picks[weapon][kind] = { name = string, inverted = bool }
+	originals = {},
+	owners = {},
+	conns = {},
+}
+
+local function nameAllowed(name)
+	if type(name) ~= "string" or name == "" then return false end
+	for _, p in ipairs(CFG.skipNamePatterns) do
+		if name:find(p, 1, true) then return false end
+	end
+	return true
+end
+
+local function buildFakeInventory()
+	table.clear(State.fakeInventory)
+	table.clear(State.fakeWeapons)
+	for name in pairs(Mods.CosmeticLibrary.Cosmetics) do
+		if nameAllowed(name) then State.fakeInventory[name] = true end
+	end
+	for name, item in pairs(Mods.ItemLibrary.Items) do
+		if nameAllowed(name) and type(item) == "table" and (item.Type == "Weapon" or item.Category) then
+			State.fakeWeapons[name] = true
+		end
+	end
+end
+
+local function toEnum(name)
+	for _, m in ipairs({ Mods.ReplicatedClass, Mods.EnumLibrary }) do
+		if m and type(m.ToEnum) == "function" then
+			local ok, v = pcall(m.ToEnum, m, name)
+			if ok and v then return v end
+		end
+	end
+	return nil
+end
+
+local function cloneCosmetic(name, fallbackType)
+	local src = Mods.CosmeticLibrary.Cosmetics[name]
+	if type(src) ~= "table" then return nil end
+	local c = table.clone(src)
+	c.Name = name
+	c.Type = c.Type or fallbackType
+	c.Seed = c.Seed or math.random(1, 1000000)
+	local enum = toEnum(name)
+	if enum then
+		c.Enum = enum
+		c.ObjectID = c.ObjectID or enum
+	end
+	return c
+end
+
+local function rebuildInventory()
+	local data = Mods.PlayerDataController.CurrentData
+	if not data then return end
+	pcall(function() data:Replicate("CosmeticInventory") end)
+	pcall(function() data:Replicate("WeaponInventory") end)
+end
+
+local function isLocalItem(item)
+	local fighter = type(item) == "table" and item.ClientFighter
+	return fighter and fighter.Player == LocalPlayer
+end
+
+
+-- ───────────────────────── game loadout UI -> equipped ─────────────────────────
+-- Port of the source's CustomizingStateChanged handler: when the player picks a cosmetic in the
+-- game's own loadout screen, store it locally so ownership checks never matter.
+
+local function rollRandom(weapon, kind)
+	local want = CFG.typeOf[kind]
+	local pool = {}
+	for name in pairs(State.fakeInventory) do
+		local c = Mods.CosmeticLibrary.Cosmetics[name]
+		if type(c) == "table" and c.Type == want and (c.ItemName == nil or c.ItemName == weapon) then
+			pool[#pool + 1] = name
+		end
+	end
+	if #pool == 0 then return nil end
+	return pool[math.random(1, #pool)]
+end
+
+local function onCustomizingChanged()
+	if not State.hooksOn then return end
+	local E = Mods.Equipment
+	local weapon = E:GetSelectedWeapon()
+	local ctype = E:GetCustomizingType()
+	local picked = E:GetSelectedCosmetic()
+	if type(weapon) ~= "string" or type(ctype) ~= "string" then return end
+	local kind = ctype:lower()
+	if not CFG.slotOf[kind] then return end
+	local slot = CFG.slotOf[kind]
+	if picked == nil then
+		-- "none" selected: confirm it is still none next frame, then blank the slot
+		task.defer(function()
+			if not State.hooksOn then return end
+			if E:GetSelectedCosmetic() ~= nil or E:GetCustomizingType() ~= ctype or E:GetSelectedWeapon() ~= weapon then return end
+			local list = State.equipped[weapon]
+			if list and list[slot] then
+				list[slot] = false
+				if State.picks[weapon] then State.picks[weapon][kind] = nil end
+				rebuildInventory()
+			end
+		end)
+		return
+	end
+	if type(picked) ~= "string" then return end
+	local inverted = false
+	pcall(function() inverted = E.EquipmentState and E.EquipmentState.CosmeticInverted == true end)
+	if picked == "RANDOM_COSMETIC" then
+		picked = rollRandom(weapon, kind)
+		if not picked then return end
+	end
+	local list = State.equipped[weapon] or {}
+	State.equipped[weapon] = list
+	if kind == "skin" then
+		local skin = cloneCosmetic(picked, "Skin")
+		if skin then list.Skin = skin end
+	elseif kind == "wrap" then
+		list.Wrap = { Name = picked, Inverted = inverted }
+	else
+		list[slot] = { Name = picked }
+	end
+	State.picks[weapon] = State.picks[weapon] or {}
+	State.picks[weapon][kind] = { name = picked, inverted = inverted }
+	rebuildInventory()
+end
+
+-- ───────────────────────── hooks ─────────────────────────
+
+local function swap(owner, key, make)
+	if type(owner) ~= "table" or type(owner[key]) ~= "function" then return false end
+	if State.originals[key] then return true end
+	State.originals[key] = owner[key]
+	State.owners[key] = owner
+	owner[key] = make(State.originals[key])
+	return true
+end
+
+local function installHooks()
+	if State.hooksOn then return true end
+	local D = Mods.PlayerDataController
+
+	swap(D, "Get", function(orig)
+		return function(self, key, ...)
+			if State.hooksOn and State.unlockAll then
+				if key == "CosmeticInventory" then
+					local real = orig(self, key, ...)
+					local out = {}
+					if type(real) == "table" then
+						for k, v in pairs(real) do out[k] = v end
+					end
+					for name in pairs(State.fakeInventory) do out[name] = true end
+					return out
+				elseif key == "WeaponInventory" then
+					local real = orig(self, key, ...)
+					local list, seen = {}, {}
+					if type(real) == "table" then
+						for _, w in ipairs(real) do
+							if type(w) == "table" and type(w.Name) == "string" then
+								list[#list + 1] = w
+								seen[w.Name] = true
+							end
+						end
+					end
+					for name in pairs(State.fakeWeapons) do
+						if not seen[name] then
+							list[#list + 1] = { Name = name, Level = 1, XP = 0, Prestige = 0 }
+							seen[name] = true
+						end
+					end
+					return list
+				end
+			end
+			return orig(self, key, ...)
+		end
+	end)
+
+	swap(D, "GetWeaponData", function(orig)
+		return function(self, name, ...)
+			local res = orig(self, name, ...)
+			if not State.hooksOn or not res then return res end
+			local eq = State.equipped[name]
+			if not eq then return res end
+			local out = table.clone(res)
+			out.Name = name
+			for k, v in pairs(eq) do out[k] = v end
+			return out
+		end
+	end)
+
+	swap(Mods.ClientItem, "_CreateViewModel", function(orig)
+		return function(self, data)
+			if State.hooksOn and isLocalItem(self) and data then
+				local eq = State.equipped[self.Name]
+				if eq and eq.Skin then
+					local dataKey = self:ToEnum("Data")
+					if data[dataKey] then
+						data[dataKey][self:ToEnum("Skin")] = eq.Skin
+						data[dataKey][self:ToEnum("Name")] = eq.Skin.Name
+					elseif data.Data then
+						data.Data.Skin = eq.Skin
+						data.Data.Name = eq.Skin.Name
+					end
+				end
+			end
+			return orig(self, data)
+		end
+	end)
+
+	swap(Mods.ClientViewModel, "new", function(orig)
+		return function(data, item)
+			local eq
+			if State.hooksOn and item and isLocalItem(item) then
+				eq = State.equipped[item.Name]
+				local RC = Mods.ReplicatedClass
+				if eq and RC and data then
+					local dataKey = RC:ToEnum("Data")
+					data[dataKey] = data[dataKey] or {}
+					if eq.Skin then data[dataKey][RC:ToEnum("Skin")] = eq.Skin end
+					if eq.Wrap then data[dataKey][RC:ToEnum("Wrap")] = eq.Wrap end
+					if eq.Charm then data[dataKey][RC:ToEnum("Charm")] = eq.Charm end
+				end
+			end
+			local vm = orig(data, item)
+			if eq and eq.Wrap and vm and vm._UpdateWrap then
+				pcall(vm._UpdateWrap, vm)
+				task.delay(0.1, function()
+					if not vm._destroyed then pcall(vm._UpdateWrap, vm) end
+				end)
+			end
+			return vm
+		end
+	end)
+
+	swap(Mods.ClientViewModel, "GetWrap", function(orig)
+		return function(vm, ...)
+			if State.hooksOn then
+				local item = vm and vm.ClientItem
+				if item and isLocalItem(item) then
+					local eq = State.equipped[item.Name]
+					if eq and eq.Wrap then return eq.Wrap end
+				end
+			end
+			return orig(vm, ...)
+		end
+	end)
+
+	local E = Mods.Equipment
+	if E and E.CustomizingStateChanged and not State.equipCon then
+		State.equipCon = E.CustomizingStateChanged:Connect(onCustomizingChanged)
+	end
+
+	State.hooksOn = true
+	return true
+end
+
+local function removeHooks()
+	State.hooksOn = false
+	if State.equipCon then
+		State.equipCon:Disconnect()
+		State.equipCon = nil
+	end
+	for key, orig in pairs(State.originals) do
+		local owner = State.owners[key]
+		if owner and owner[key] ~= orig then owner[key] = orig end
+	end
+	table.clear(State.originals)
+	table.clear(State.owners)
+end
+
+-- ───────────────────────── cosmetics changer logic ─────────────────────────
+
+local function listWeapons()
+	local seen, out = {}, {}
+	local function add(name)
+		if nameAllowed(name) and not seen[name] then
+			seen[name] = true
+			out[#out + 1] = name
+		end
+	end
+	-- source 1: every weapon that owns at least one skin (Skin.ItemName == weapon, confirmed in the source)
+	for _, c in pairs(Mods.CosmeticLibrary.Cosmetics) do
+		if type(c) == "table" and c.Type == "Skin" then add(c.ItemName) end
+	end
+	-- source 2: ItemLibrary.Items entries that look like weapons (same test as BuildFakeInventory)
+	for name, item in pairs(Mods.ItemLibrary.Items) do
+		if type(item) == "table" and (item.Type == "Weapon" or item.Category) then add(name) end
+	end
+	table.sort(out)
+	return out
+end
+
+local function listOptions(weapon, kind)
+	local out = {}
+	local want = CFG.typeOf[kind]
+	for name, c in pairs(Mods.CosmeticLibrary.Cosmetics) do
+		if nameAllowed(name) and type(c) == "table" and c.Type == want then
+			if kind == "skin" then
+				if c.ItemName == weapon then out[#out + 1] = name end
+			elseif c.ItemName == nil or c.ItemName == weapon then
+				out[#out + 1] = name
+			end
+		end
+	end
+	table.sort(out)
+	return out
+end
+
+local function applyPick(weapon, kind, name, inverted)
+	local c = Mods.CosmeticLibrary.Cosmetics[name]
+	if type(c) ~= "table" then return false, "unknown cosmetic" end
+	if kind == "skin" and not (c.Type == "Skin" and c.ItemName == weapon) then
+		return false, "skin does not belong to this weapon"
+	end
+	local list = State.equipped[weapon] or {}
+	State.equipped[weapon] = list
+	local slot = CFG.slotOf[kind]
+	if kind == "skin" then
+		local skin = cloneCosmetic(name, "Skin")
+		if not skin then return false, "clone failed" end
+		list.Skin = skin
+	elseif kind == "wrap" then
+		list.Wrap = { Name = name, Inverted = inverted == true }
+	else
+		list[slot] = { Name = name }
+	end
+	State.picks[weapon] = State.picks[weapon] or {}
+	State.picks[weapon][kind] = { name = name, inverted = inverted == true }
+	if not installHooks() then return false, "hooks failed" end
+	rebuildInventory()
+	return true
+end
+
+local function clearPick(weapon, kind)
+	local list = State.equipped[weapon]
+	if list then list[CFG.slotOf[kind]] = nil end
+	if State.picks[weapon] then State.picks[weapon][kind] = nil end
+	rebuildInventory()
+end
+
+local function setUnlockAll(on)
+	if on then
+		buildFakeInventory()
+		State.unlockAll = true
+		if not installHooks() then State.unlockAll = false return false end
+	else
+		State.unlockAll = false
+		if next(State.equipped) == nil then removeHooks() end
+	end
+	rebuildInventory()
+	return true
+end
+
+-- ───────────────────────── UI ─────────────────────────
+
+local C = {
+	panel = Color3.fromRGB(16, 16, 16),
+	bar = Color3.fromRGB(30, 30, 30),
+	btn = Color3.fromRGB(58, 58, 58),
+	btnOn = Color3.fromRGB(40, 160, 70),
+	btnAlt = Color3.fromRGB(40, 40, 40),
+	red = Color3.fromRGB(255, 95, 87), -- macOS close
+	yellow = Color3.fromRGB(254, 188, 46), -- macOS minimize
+	green = Color3.fromRGB(40, 200, 64), -- macOS zoom
+	text = Color3.fromRGB(235, 235, 235),
+	dim = Color3.fromRGB(140, 140, 140),
+}
+
+local function guiParent()
+	local ok, h = pcall(function() return gethui and gethui() end)
+	if ok and h then return h end
+	ok, h = pcall(function() return cloneref(game:GetService("CoreGui")) end)
+	if ok and h then return h end
+	return LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "KhangSkinChange"
+gui.ResetOnSpawn = false
+gui.DisplayOrder = 999
+gui.Parent = guiParent()
+
+local function corner(o, r)
+	local u = Instance.new("UICorner")
+	u.CornerRadius = UDim.new(0, r or 4)
+	u.Parent = o
+end
+
+local function label(parent, text, pos, size, color, scale)
+	local l = Instance.new("TextLabel")
+	l.BackgroundTransparency = 1
+	l.Text = text
+	l.TextColor3 = color or C.text
+	l.Font = Enum.Font.GothamBold
+	l.TextSize = scale or 14
+	l.TextWrapped = true
+	l.Position, l.Size = pos, size
+	l.Parent = parent
+	return l
+end
+
+local function button(parent, text, pos, size, color, cb)
+	local b = Instance.new("TextButton")
+	b.AutoButtonColor = true
+	b.BackgroundColor3 = color
+	b.Text = text
+	b.TextColor3 = C.text
+	b.Font = Enum.Font.GothamBold
+	b.TextSize = 14
+	b.Position, b.Size = pos, size
+	b.Parent = parent
+	corner(b, 3)
+	b.MouseButton1Click:Connect(cb)
+	return b
+end
+
+local function makeDraggable(handle, frame)
+	local dragging, startPos, startInput
+	table.insert(State.conns, handle.InputBegan:Connect(function(i)
+		if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+			dragging, startPos, startInput = true, frame.Position, i.Position
+			i.Changed:Connect(function()
+				if i.UserInputState == Enum.UserInputState.End then dragging = false end
+			end)
+		end
+	end))
+	table.insert(State.conns, UserInputService.InputChanged:Connect(function(i)
+		if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+			local d = i.Position - startInput
+			frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+		end
+	end))
+end
+
+-- macOS-style window buttons: red = close, yellow = minimize to title bar, green = zoom (toggle size)
+local function trafficLights(bar, frame, barH, onClose)
+	local fullSize = frame.Size
+	local minimized, zoomed = false, false
+	local function dot(x, color, cb)
+		local d = Instance.new("TextButton")
+		d.Text = ""
+		d.AutoButtonColor = true
+		d.BackgroundColor3 = color
+		d.BorderSizePixel = 0
+		d.Size = UDim2.fromOffset(16, 16)
+		d.Position = UDim2.fromOffset(x, math.floor((barH - 16) / 2))
+		d.ZIndex = 5
+		d.Parent = bar
+		local u = Instance.new("UICorner")
+		u.CornerRadius = UDim.new(1, 0)
+		u.Parent = d
+		d.MouseButton1Click:Connect(cb)
+	end
+	dot(14, C.red, onClose)
+	dot(38, C.yellow, function()
+		minimized = not minimized
+		for _, c in ipairs(frame:GetChildren()) do
+			if c:IsA("GuiObject") and c ~= bar then c.Visible = not minimized end
+		end
+		frame.Size = minimized and UDim2.new(fullSize.X.Scale, fullSize.X.Offset, 0, barH) or fullSize
+	end)
+	dot(62, C.green, function()
+		zoomed = not zoomed
+		local us = frame:FindFirstChildOfClass("UIScale")
+		if us then us.Scale = zoomed and CFG.uiScale * 1.5 or CFG.uiScale end
+	end)
+end
+
+local main = Instance.new("Frame")
+main.Name = "Main"
+main.Size = UDim2.fromOffset(500, 305)
+main.Position = UDim2.fromOffset(640, 120)
+main.BackgroundColor3 = C.panel
+main.BorderSizePixel = 0
+main.Parent = gui
+corner(main, 2)
+do
+	local us = Instance.new("UIScale")
+	us.Scale = CFG.uiScale
+	us.Parent = main
+end
+
+local bar = Instance.new("Frame")
+bar.Size = UDim2.new(1, 0, 0, 55)
+bar.BackgroundColor3 = C.bar
+bar.BorderSizePixel = 0
+bar.Parent = main
+label(bar, CFG.title, UDim2.new(0, 0, 0, 0), UDim2.new(1, 0, 1, 0), C.text, 16)
+makeDraggable(bar, main)
+
+local status
+trafficLights(bar, main, 55, function() gui.Enabled = false end)
+
+local unlockBtn
+unlockBtn = button(main, "UNLOCK ALL", UDim2.fromOffset(125, 83), UDim2.fromOffset(250, 75), C.btn, function()
+	local want = not State.unlockAll
+	local ok = setUnlockAll(want)
+	if ok then
+		unlockBtn.Text = want and "UNLOCK ALL: ON" or "UNLOCK ALL"
+		unlockBtn.BackgroundColor3 = want and C.btnOn or C.btn
+		status.Text = want and "Unlock all on. Reopen the loadout menu if it was already open." or "Unlock all off."
+	else
+		status.Text = "Could not enable unlock all (hooks failed)."
+	end
+end)
+
+local changerBtn = button(main, "SHOW COSMETICS CHANGER", UDim2.fromOffset(125, 175), UDim2.fromOffset(250, 75), C.btnAlt, function() end)
+
+status = label(main, "", UDim2.fromOffset(20, 262), UDim2.new(1, -40, 0, 36), C.dim, 12)
+status.TextXAlignment = Enum.TextXAlignment.Left
+status.TextYAlignment = Enum.TextYAlignment.Top
+
+-- changer panel
+local ch = Instance.new("Frame")
+ch.Name = "Changer"
+ch.Size = UDim2.fromOffset(560, 400)
+ch.Position = UDim2.fromOffset(640 + math.floor(500 * CFG.uiScale) + 10, 120)
+ch.BackgroundColor3 = C.panel
+ch.BorderSizePixel = 0
+ch.Visible = false
+ch.Parent = gui
+corner(ch, 2)
+do
+	local us = Instance.new("UIScale")
+	us.Scale = CFG.uiScale
+	us.Parent = ch
+end
+
+local chBar = Instance.new("Frame")
+chBar.Size = UDim2.new(1, 0, 0, 40)
+chBar.BackgroundColor3 = C.bar
+chBar.BorderSizePixel = 0
+chBar.Parent = ch
+label(chBar, "COSMETICS CHANGER", UDim2.new(0, 0, 0, 0), UDim2.new(1, 0, 1, 0), C.text, 14)
+makeDraggable(chBar, ch)
+trafficLights(chBar, ch, 40, function() ch.Visible = false end)
+
+local function scroller(pos, size)
+	local s = Instance.new("ScrollingFrame")
+	s.Position, s.Size = pos, size
+	s.BackgroundColor3 = C.bar
+	s.BorderSizePixel = 0
+	s.ScrollBarThickness = 4
+	s.CanvasSize = UDim2.new()
+	s.AutomaticCanvasSize = Enum.AutomaticSize.Y
+	s.Parent = ch
+	local l = Instance.new("UIListLayout")
+	l.Padding = UDim.new(0, 2)
+	l.Parent = s
+	return s
+end
+
+local weaponList = scroller(UDim2.fromOffset(10, 50), UDim2.fromOffset(170, 300))
+local optionList = scroller(UDim2.fromOffset(190, 90), UDim2.fromOffset(360, 260))
+
+local search = Instance.new("TextBox")
+search.PlaceholderText = "search"
+search.Text = ""
+search.BackgroundColor3 = C.bar
+search.TextColor3 = C.text
+search.PlaceholderColor3 = C.dim
+search.Font = Enum.Font.Gotham
+search.TextSize = 13
+search.ClearTextOnFocus = false
+search.Position, search.Size = UDim2.fromOffset(450, 50), UDim2.fromOffset(100, 30)
+search.Parent = ch
+corner(search, 3)
+
+local sel = { weapon = nil, kind = "skin", option = nil, inverted = false }
+local info = label(ch, "pick a weapon", UDim2.fromOffset(10, 356), UDim2.fromOffset(300, 36), C.dim, 12)
+info.TextXAlignment = Enum.TextXAlignment.Left
+
+local function clearList(s)
+	for _, c in ipairs(s:GetChildren()) do
+		if c:IsA("GuiObject") then c:Destroy() end
+	end
+end
+
+local function fillList(s, items, onPick, current)
+	clearList(s)
+	for _, name in ipairs(items) do
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.new(1, -6, 0, 24)
+		b.BackgroundColor3 = (name == current) and C.btn or C.btnAlt
+		b.Text = name
+		b.TextColor3 = C.text
+		b.Font = Enum.Font.Gotham
+		b.TextSize = 13
+		b.TextTruncate = Enum.TextTruncate.AtEnd
+		b.Parent = s
+		corner(b, 3)
+		b.MouseButton1Click:Connect(function() onPick(name) end)
+	end
+end
+
+local kindButtons = {}
+local function refreshOptions()
+	if not sel.weapon then fillList(optionList, {}, function() end) return end
+	local all = listOptions(sel.weapon, sel.kind)
+	local q = search.Text:lower()
+	local shown = {}
+	for _, n in ipairs(all) do
+		if q == "" or n:lower():find(q, 1, true) then shown[#shown + 1] = n end
+	end
+	local cur = State.picks[sel.weapon] and State.picks[sel.weapon][sel.kind]
+	fillList(optionList, shown, function(n)
+		sel.option = n
+		info.Text = sel.weapon .. " / " .. sel.kind .. ": " .. n
+		refreshOptions()
+	end, sel.option or (cur and cur.name))
+	if #all == 0 then info.Text = "no " .. sel.kind .. " entries found for " .. sel.weapon end
+end
+
+for i, k in ipairs(CFG.kinds) do
+	kindButtons[k] = button(ch, k:upper(), UDim2.fromOffset(190 + (i - 1) * 85, 50), UDim2.fromOffset(80, 30), (k == sel.kind) and C.btn or C.btnAlt, function()
+		sel.kind, sel.option = k, nil
+		for kk, bb in pairs(kindButtons) do bb.BackgroundColor3 = (kk == k) and C.btn or C.btnAlt end
+		refreshOptions()
+	end)
+end
+search:GetPropertyChangedSignal("Text"):Connect(refreshOptions)
+
+button(ch, "APPLY", UDim2.fromOffset(320, 358), UDim2.fromOffset(70, 34), C.btnOn, function()
+	if not (sel.weapon and sel.option) then info.Text = "pick a weapon and an option first" return end
+	local ok, err = applyPick(sel.weapon, sel.kind, sel.option, sel.inverted)
+	info.Text = ok and ("applied " .. sel.option .. " on " .. sel.weapon .. " (re-equip the weapon to see it)") or ("failed: " .. tostring(err))
+end)
+button(ch, "CLEAR", UDim2.fromOffset(396, 358), UDim2.fromOffset(70, 34), C.btnAlt, function()
+	if not sel.weapon then return end
+	clearPick(sel.weapon, sel.kind)
+	sel.option = nil
+	info.Text = "cleared " .. sel.kind .. " on " .. sel.weapon
+	refreshOptions()
+end)
+local invBtn
+invBtn = button(ch, "INVERT: OFF", UDim2.fromOffset(472, 358), UDim2.fromOffset(80, 34), C.btnAlt, function()
+	sel.inverted = not sel.inverted
+	invBtn.Text = sel.inverted and "INVERT: ON" or "INVERT: OFF"
+end)
+
+local function refreshWeapons()
+	fillList(weaponList, listWeapons(), function(n)
+		sel.weapon, sel.option = n, nil
+		refreshWeapons()
+		refreshOptions()
+	end, sel.weapon)
+end
+
+-- ───────────────────────── boot ─────────────────────────
+
+local function destroy()
+	removeHooks()
+	table.clear(State.equipped)
+	for _, c in ipairs(State.conns) do pcall(function() c:Disconnect() end) end
+	if gui then gui:Destroy() end
+end
+
+local ok, err = loadModules()
+if not ok then
+	status.Text = "Init failed: " .. tostring(err) .. "\nThe game's module names may differ from the supplied script's build."
+	unlockBtn.Active = false
+	changerBtn.Active = false
+else
+	changerBtn.MouseButton1Click:Connect(function()
+		ch.Visible = not ch.Visible
+		if ch.Visible then refreshWeapons() refreshOptions() end
+	end)
+	status.Text = Mods.Equipment and "" or "Equipment UI module NOT found: equipping inside the game menu will not apply, use the changer panel."
+end
+
+if getgenv then getgenv().KhangSkinChange = { destroy = destroy } end
