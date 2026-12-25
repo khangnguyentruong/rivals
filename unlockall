@@ -92,7 +92,34 @@ local State = {
 	originals = {},
 	owners = {},
 	conns = {},
+	ui = { kind = "skin", inverted = false }, -- changer selection, saved in the config
 }
+
+-- ───────────────────────── config (save / load) ─────────────────────────
+-- Saved with the executor's file API (writefile/readfile). Autosaves on every change, autoloads on start.
+
+local HttpService = cloneref(game:GetService("HttpService"))
+local CONFIG_DIR = "KhangSkinChange"
+local CONFIG_FILE = "KhangSkinChange/config.json"
+
+local function fsOk()
+	return type(writefile) == "function" and type(readfile) == "function" and type(isfile) == "function"
+end
+
+local function saveConfig()
+	if State.loading or not fsOk() then return false end
+	return (pcall(function()
+		if type(makefolder) == "function" and type(isfolder) == "function" and not isfolder(CONFIG_DIR) then
+			makefolder(CONFIG_DIR)
+		end
+		writefile(CONFIG_FILE, HttpService:JSONEncode({
+			version = 1,
+			unlockAll = State.unlockAll,
+			picks = State.picks,
+			ui = { weapon = State.ui.weapon, kind = State.ui.kind },
+		}))
+	end))
+end
 
 local function nameAllowed(name)
 	if type(name) ~= "string" or name == "" then return false end
@@ -105,8 +132,10 @@ end
 local function buildFakeInventory()
 	table.clear(State.fakeInventory)
 	table.clear(State.fakeWeapons)
-	for name in pairs(Mods.CosmeticLibrary.Cosmetics) do
-		if nameAllowed(name) then State.fakeInventory[name] = true end
+	for name, c in pairs(Mods.CosmeticLibrary.Cosmetics) do
+		local t = type(c) == "table" and c.Type or nil
+		-- emotes and finishers are intentionally not unlocked
+		if nameAllowed(name) and t ~= "Emote" and t ~= "Finisher" then State.fakeInventory[name] = true end
 	end
 	for name, item in pairs(Mods.ItemLibrary.Items) do
 		if nameAllowed(name) and type(item) == "table" and (item.Type == "Weapon" or item.Category) then
@@ -190,6 +219,7 @@ local function onCustomizingChanged()
 				list[slot] = false
 				if State.picks[weapon] then State.picks[weapon][kind] = nil end
 				rebuildInventory()
+				saveConfig()
 			end
 		end)
 		return
@@ -214,6 +244,7 @@ local function onCustomizingChanged()
 	State.picks[weapon] = State.picks[weapon] or {}
 	State.picks[weapon][kind] = { name = picked, inverted = inverted }
 	rebuildInventory()
+	saveConfig()
 end
 
 -- ───────────────────────── hooks ─────────────────────────
@@ -419,6 +450,7 @@ local function applyPick(weapon, kind, name, inverted)
 	State.picks[weapon][kind] = { name = name, inverted = inverted == true }
 	if not installHooks() then return false, "hooks failed" end
 	rebuildInventory()
+	saveConfig()
 	return true
 end
 
@@ -427,6 +459,7 @@ local function clearPick(weapon, kind)
 	if list then list[CFG.slotOf[kind]] = nil end
 	if State.picks[weapon] then State.picks[weapon][kind] = nil end
 	rebuildInventory()
+	saveConfig()
 end
 
 local function setUnlockAll(on)
@@ -439,7 +472,49 @@ local function setUnlockAll(on)
 		if next(State.equipped) == nil then removeHooks() end
 	end
 	rebuildInventory()
+	saveConfig()
 	return true
+end
+
+local function loadConfig()
+	if not fsOk() then return false, "this executor has no file API" end
+	if not isfile(CONFIG_FILE) then return false, "no saved config yet" end
+	local ok, data = pcall(function() return HttpService:JSONDecode(readfile(CONFIG_FILE)) end)
+	if not ok or type(data) ~= "table" then return false, "config file is unreadable" end
+	State.loading = true
+	local applied = 0
+	if type(data.picks) == "table" then
+		for weapon, kinds in pairs(data.picks) do
+			if type(weapon) == "string" and type(kinds) == "table" then
+				for kind, pick in pairs(kinds) do
+					if CFG.slotOf[kind] and type(pick) == "table" and type(pick.name) == "string" then
+						if applyPick(weapon, kind, pick.name, pick.inverted == true) then applied = applied + 1 end
+					end
+				end
+			end
+		end
+	end
+	if data.unlockAll == true then setUnlockAll(true) end
+	if type(data.ui) == "table" then
+		if type(data.ui.weapon) == "string" then State.ui.weapon = data.ui.weapon end
+		if type(data.ui.kind) == "string" and CFG.slotOf[data.ui.kind] then State.ui.kind = data.ui.kind end
+	end
+	State.loading = false
+	-- the player's data may not be ready yet at join, so ask for a rebuild again a little later
+	task.delay(3, function() pcall(rebuildInventory) end)
+	task.delay(8, function() pcall(rebuildInventory) end)
+	return true, applied
+end
+
+local function resetConfig()
+	State.loading = true
+	State.unlockAll = false
+	table.clear(State.equipped)
+	table.clear(State.picks)
+	removeHooks()
+	State.loading = false
+	if fsOk() and type(delfile) == "function" then pcall(function() if isfile(CONFIG_FILE) then delfile(CONFIG_FILE) end end) end
+	rebuildInventory()
 end
 
 -- ───────────────────────── UI ─────────────────────────
@@ -559,7 +634,7 @@ end
 
 local main = Instance.new("Frame")
 main.Name = "Main"
-main.Size = UDim2.fromOffset(500, 305)
+main.Size = UDim2.fromOffset(500, 345)
 main.Position = UDim2.fromOffset(640, 120)
 main.BackgroundColor3 = C.panel
 main.BorderSizePixel = 0
@@ -597,9 +672,39 @@ end)
 
 local changerBtn = button(main, "SHOW COSMETICS CHANGER", UDim2.fromOffset(125, 175), UDim2.fromOffset(250, 75), C.btnAlt, function() end)
 
-status = label(main, "", UDim2.fromOffset(20, 262), UDim2.new(1, -40, 0, 36), C.dim, 12)
+status = label(main, "", UDim2.fromOffset(20, 302), UDim2.new(1, -40, 0, 36), C.dim, 12)
 status.TextXAlignment = Enum.TextXAlignment.Left
 status.TextYAlignment = Enum.TextYAlignment.Top
+
+local syncChangerUI
+
+local function setUnlockVisual(on)
+	unlockBtn.Text = on and "UNLOCK ALL: ON" or "UNLOCK ALL"
+	unlockBtn.BackgroundColor3 = on and C.btnOn or C.btn
+end
+
+-- config row: SAVE / LOAD / RESET
+button(main, "SAVE CONFIG", UDim2.fromOffset(125, 262), UDim2.fromOffset(80, 32), C.btnAlt, function()
+	if not fsOk() then status.Text = "This executor has no file API, cannot save." return end
+	status.Text = saveConfig() and "Config saved." or "Save failed."
+end)
+button(main, "LOAD CONFIG", UDim2.fromOffset(210, 262), UDim2.fromOffset(80, 32), C.btnAlt, function()
+	local ok, res = loadConfig()
+	if ok then
+		setUnlockVisual(State.unlockAll)
+		syncChangerUI()
+		status.Text = "Config loaded (" .. tostring(res) .. " picks). Re-equip weapons to see them."
+	else
+		status.Text = "Load failed: " .. tostring(res)
+	end
+end)
+button(main, "RESET", UDim2.fromOffset(295, 262), UDim2.fromOffset(80, 32), C.btnAlt, function()
+	resetConfig()
+	setUnlockVisual(false)
+	State.ui.weapon, State.ui.option = nil, nil
+	syncChangerUI()
+	status.Text = "Reset: unlock all off, picks and saved config cleared."
+end)
 
 -- changer panel
 local ch = Instance.new("Frame")
@@ -657,7 +762,7 @@ search.Position, search.Size = UDim2.fromOffset(450, 50), UDim2.fromOffset(100, 
 search.Parent = ch
 corner(search, 3)
 
-local sel = { weapon = nil, kind = "skin", option = nil, inverted = false }
+local sel = State.ui
 local info = label(ch, "pick a weapon", UDim2.fromOffset(10, 356), UDim2.fromOffset(300, 36), C.dim, 12)
 info.TextXAlignment = Enum.TextXAlignment.Left
 
@@ -705,6 +810,7 @@ end
 for i, k in ipairs(CFG.kinds) do
 	kindButtons[k] = button(ch, k:upper(), UDim2.fromOffset(190 + (i - 1) * 85, 50), UDim2.fromOffset(80, 30), (k == sel.kind) and C.btn or C.btnAlt, function()
 		sel.kind, sel.option = k, nil
+		saveConfig()
 		for kk, bb in pairs(kindButtons) do bb.BackgroundColor3 = (kk == k) and C.btn or C.btnAlt end
 		refreshOptions()
 	end)
@@ -732,9 +838,16 @@ end)
 local function refreshWeapons()
 	fillList(weaponList, listWeapons(), function(n)
 		sel.weapon, sel.option = n, nil
+		saveConfig()
 		refreshWeapons()
 		refreshOptions()
 	end, sel.weapon)
+end
+
+syncChangerUI = function()
+	for kk, bb in pairs(kindButtons) do bb.BackgroundColor3 = (kk == sel.kind) and C.btn or C.btnAlt end
+	refreshWeapons()
+	refreshOptions()
 end
 
 -- ───────────────────────── boot ─────────────────────────
@@ -757,6 +870,16 @@ else
 		if ch.Visible then refreshWeapons() refreshOptions() end
 	end)
 	status.Text = Mods.Equipment and "" or "Equipment UI module NOT found: equipping inside the game menu will not apply, use the changer panel."
+	local loaded, count = loadConfig()
+	if loaded then
+		setUnlockVisual(State.unlockAll)
+		syncChangerUI()
+		local msg = "Config loaded (" .. tostring(count) .. " picks)."
+		if status.Text == "" then
+			status.Text = msg
+			task.delay(4, function() if status.Text == msg then status.Text = "" end end)
+		end
+	end
 end
 
 if getgenv then getgenv().KhangSkinChange = { destroy = destroy } end
