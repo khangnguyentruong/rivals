@@ -634,7 +634,7 @@ end
 
 local main = Instance.new("Frame")
 main.Name = "Main"
-main.Size = UDim2.fromOffset(500, 345)
+main.Size = UDim2.fromOffset(500, 305)
 main.Position = UDim2.fromOffset(640, 120)
 main.BackgroundColor3 = C.panel
 main.BorderSizePixel = 0
@@ -672,7 +672,7 @@ end)
 
 local changerBtn = button(main, "SHOW COSMETICS CHANGER", UDim2.fromOffset(125, 175), UDim2.fromOffset(250, 75), C.btnAlt, function() end)
 
-status = label(main, "", UDim2.fromOffset(20, 302), UDim2.new(1, -40, 0, 36), C.dim, 12)
+status = label(main, "", UDim2.fromOffset(20, 262), UDim2.new(1, -40, 0, 36), C.dim, 12)
 status.TextXAlignment = Enum.TextXAlignment.Left
 status.TextYAlignment = Enum.TextYAlignment.Top
 
@@ -683,28 +683,6 @@ local function setUnlockVisual(on)
 	unlockBtn.BackgroundColor3 = on and C.btnOn or C.btn
 end
 
--- config row: SAVE / LOAD / RESET
-button(main, "SAVE CONFIG", UDim2.fromOffset(125, 262), UDim2.fromOffset(80, 32), C.btnAlt, function()
-	if not fsOk() then status.Text = "This executor has no file API, cannot save." return end
-	status.Text = saveConfig() and "Config saved." or "Save failed."
-end)
-button(main, "LOAD CONFIG", UDim2.fromOffset(210, 262), UDim2.fromOffset(80, 32), C.btnAlt, function()
-	local ok, res = loadConfig()
-	if ok then
-		setUnlockVisual(State.unlockAll)
-		syncChangerUI()
-		status.Text = "Config loaded (" .. tostring(res) .. " picks). Re-equip weapons to see them."
-	else
-		status.Text = "Load failed: " .. tostring(res)
-	end
-end)
-button(main, "RESET", UDim2.fromOffset(295, 262), UDim2.fromOffset(80, 32), C.btnAlt, function()
-	resetConfig()
-	setUnlockVisual(false)
-	State.ui.weapon, State.ui.option = nil, nil
-	syncChangerUI()
-	status.Text = "Reset: unlock all off, picks and saved config cleared."
-end)
 
 -- changer panel
 local ch = Instance.new("Frame")
@@ -871,6 +849,11 @@ else
 	end)
 	status.Text = Mods.Equipment and "" or "Equipment UI module NOT found: equipping inside the game menu will not apply, use the changer panel."
 	local loaded, count = loadConfig()
+	if not loaded and status.Text == "" then
+		local why = "Autoload: " .. tostring(count)
+		status.Text = why
+		task.delay(6, function() if status.Text == why then status.Text = "" end end)
+	end
 	if loaded then
 		setUnlockVisual(State.unlockAll)
 		syncChangerUI()
